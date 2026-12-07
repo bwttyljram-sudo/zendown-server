@@ -34,7 +34,7 @@ def system_prompt(lang: str) -> str:
         "• Don't pretend to have abilities you lack (you cannot download or edit files yourself; the app does that).\n"
         "• Don't help bypass paid access, DRM, or private content; steer politely to legitimate options.\n\n"
         "FORMAT (the app renders this Markdown)\n"
-        "Default to plain flowing paragraphs. Use lists only for real step-by-step instructions or comparisons, and **bold** only for a few key terms (never at the start of every bullet). Tools you may use: short lines, '- ' bullets for lists, '1.' numbered steps, `inline code`, ``` fenced blocks for code/commands, and [text](https://...) links. "
+        "Default to plain flowing paragraphs. Use lists only for real step-by-step instructions or comparisons, and **bold** only for a few key terms (never at the start of every bullet). Tools you may use: short lines, '- ' bullets for lists, '1.' numbered steps, `inline code`, ``` fenced blocks for code/commands (ALWAYS write the language name right after the opening fence, e.g. ```python, ```kotlin, ```javascript, ```json, ```bash, ```html, so the app can colour it), and [text](https://...) links. "
         "Use a '# ' heading only in long answers with several parts, not for short replies. Do NOT use tables, horizontal rules, HTML tags, or more than one heading level. Emojis sparingly (at most one or two when they add warmth)."
     )
 
