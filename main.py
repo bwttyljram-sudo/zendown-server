@@ -106,12 +106,12 @@ def to_int(v):
 
 
 # ------------------------------------------------------------------ public endpoints
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def root():
     return {"name": "ZenDown server", "api": API_VERSION}
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     return {"ok": True}
 
@@ -287,3 +287,4 @@ def admin(req: Request):
         return HTMLResponse(render())
     except Exception as e:
         return HTMLResponse("Database error: " + str(e)[:200], status_code=500)
+
