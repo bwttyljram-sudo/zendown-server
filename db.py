@@ -70,5 +70,7 @@ def init():
         ("CREATE INDEX IF NOT EXISTS devices_tok ON devices(tok)", None),
         ("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, iid TEXT, ts INTEGER, e TEXT, pf TEXT, kind TEXT, q INTEGER, ok INTEGER, prep_ms INTEGER, total_ms INTEGER, mb INTEGER, reused INTEGER, err TEXT, ver TEXT)", None),
         ("CREATE INDEX IF NOT EXISTS events_e_ts ON events(e, ts)", None),
+        ("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)", None),
         ("CREATE TABLE IF NOT EXISTS ai_daily (iid TEXT, day TEXT, n INTEGER, PRIMARY KEY (iid, day))", None),
     ])
+
