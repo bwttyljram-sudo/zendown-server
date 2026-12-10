@@ -73,4 +73,8 @@ def init():
         ("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)", None),
         ("CREATE TABLE IF NOT EXISTS ai_daily (iid TEXT, day TEXT, n INTEGER, PRIMARY KEY (iid, day))", None),
     ])
+    try:                                    # country code column (SQLite has no "ADD COLUMN IF NOT EXISTS")
+        run([("ALTER TABLE devices ADD COLUMN cc TEXT", None)])
+    except Exception:
+        pass
 
