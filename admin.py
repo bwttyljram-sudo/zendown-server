@@ -20,6 +20,20 @@ def table(head, rows, empty="—"):
     return f"<table><tr>{h}</tr>{b}</table>"
 
 
+COUNTRIES = {
+    "BH": "البحرين", "SA": "السعودية", "AE": "الإمارات", "KW": "الكويت", "QA": "قطر", "OM": "عُمان", "YE": "اليمن",
+    "IQ": "العراق", "SY": "سوريا", "JO": "الأردن", "LB": "لبنان", "PS": "فلسطين", "EG": "مصر", "SD": "السودان",
+    "LY": "ليبيا", "TN": "تونس", "DZ": "الجزائر", "MA": "المغرب", "MR": "موريتانيا", "SO": "الصومال",
+    "TR": "تركيا", "IR": "إيران", "US": "أمريكا", "GB": "بريطانيا", "DE": "ألمانيا", "FR": "فرنسا", "ES": "إسبانيا",
+    "IT": "إيطاليا", "NL": "هولندا", "SE": "السويد", "CA": "كندا", "AU": "أستراليا", "IN": "الهند", "PK": "باكستان",
+    "ID": "إندونيسيا", "MY": "ماليزيا", "RU": "روسيا", "UA": "أوكرانيا", "BR": "البرازيل", "NG": "نيجيريا",
+}
+
+
+def country_name(cc):
+    return "غير معروف" if not cc else f"{COUNTRIES.get(cc, cc)} ({cc})"
+
+
 def secs(ms):
     return "—" if ms is None else f"{ms / 1000:.1f}s"
 
@@ -52,11 +66,33 @@ def render() -> str:
         ("SELECT strftime('%Y-%m-%d', ts/1000, 'unixepoch') d, COUNT(DISTINCT iid) FROM events WHERE ts >= ? GROUP BY d ORDER BY d DESC LIMIT 14", [now - 14 * DAY]),  # 15
         ("SELECT COUNT(*) FROM events WHERE e='dl_ok' AND ts >= ?", [d7]),                  # 16
         ("SELECT COUNT(*) FROM events WHERE e='dl_fail' AND ts >= ?", [d7]),                # 17
+        ("SELECT COUNT(*) FROM devices WHERE last_seen >= ?", [now - 5 * 60_000]),          # 18 active now (5 min)
+        ("SELECT COUNT(*) FROM devices WHERE last_seen >= ?", [now - 15 * 60_000]),         # 19 (15 min)
+        ("SELECT COUNT(*) FROM devices WHERE last_seen >= ?", [now - 60 * 60_000]),         # 20 (1 hour)
+        ("SELECT COUNT(*), AVG(total_ms), MAX(total_ms) FROM events WHERE e='session' AND total_ms > 0 AND ts >= ?", [d7]),   # 21
+        ("SELECT COUNT(DISTINCT iid) FROM events WHERE e='session' AND ts >= ?", [d7]),     # 22
+        ("SELECT cc, COUNT(*), SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) FROM devices GROUP BY cc ORDER BY 2 DESC LIMIT 25", [d7]),  # 23
     ])
     g = lambda i: res[i][0][0] if res[i] else 0
     ok7, fail7 = g(16), g(17)
     rate = f"{100 * ok7 / (ok7 + fail7):.0f}%" if ok7 + fail7 else "—"
-    cards = [("المثبّتون", g(0)), ("نشطون اليوم", g(1)), ("نشطون 7 أيام", g(2)), ("نشطون 30 يوم", g(3)),
+    sess = res[21][0] if res[21] else [0, None, None]
+    n_sess, avg_ms, max_ms = sess[0] or 0, sess[1], sess[2]
+    users_sess = g(22)
+
+    def mins(ms):
+        if not ms:
+            return "—"
+        s_ = int(ms / 1000)
+        return f"{s_ // 60}د {s_ % 60}ث" if s_ >= 60 else f"{s_}ث"
+
+    avg_per_user = ""
+    if n_sess and users_sess:
+        avg_per_user = f"{n_sess / users_sess:.1f}"
+    total_dev = g(0) or 1
+    countries = [(country_name(r[0]), r[1], f"{100 * r[1] / total_dev:.0f}%", r[2] or 0) for r in res[23]]
+    cards = [("نشطون الآن (5 د)", g(18)), ("نشطون (15 د)", g(19)), ("نشطون (ساعة)", g(20)),
+             ("متوسط مدة الجلسة (7 أيام)", mins(avg_ms)), ("المثبّتون", g(0)), ("نشطون اليوم", g(1)), ("نشطون 7 أيام", g(2)), ("نشطون 30 يوم", g(3)),
              ("تثبيتات جديدة (24س)", g(4)), ("تثبيتات جديدة (7 أيام)", g(5)),
              ("تحميلات ناجحة (7 أيام)", ok7), ("نسبة النجاح (7 أيام)", rate),
              ("رسائل زين اليوم", g(10)), ("رسائل زين (7 أيام)", g(11)), ("فشل زين (7 أيام)", g(12)), ("روابط غير مدعومة (7 أيام)", g(14))]
@@ -81,6 +117,11 @@ th,td{{padding:8px 10px;text-align:right;border-bottom:1px solid #1D2B45}}th{{co
 </style></head><body><h1>ZenDown — لوحة الإحصائيات</h1>
 <div class="muted">البيانات مجهولة: أسماء المنصات فقط، بدون روابط أو أسماء مستخدمين. التحديث: أعد فتح الصفحة.</div>
 <h2>نظرة عامة</h2><div class="grid">{cards_html}</div>
+<div class="muted" style="margin-top:8px">"نشطون الآن" يعتمد على آخر اتصال من التطبيق بالسيرفر، وتزيد دقته بعد تحديث التطبيق (نبضات الحضور).</div>
+<h2>الوقت داخل التطبيق (7 أيام)</h2>{table(["المقياس","القيمة"], [["متوسط مدة الجلسة", mins(avg_ms)], ["أطول جلسة", mins(max_ms)], ["عدد الجلسات", n_sess], ["متوسط الجلسات لكل مستخدم", avg_per_user or "—"]], empty="لا بيانات بعد")}
+{'' if n_sess else '<div class="muted">لا توجد بيانات جلسات بعد: تظهر بعد تحديث التطبيق القادم.</div>'}
+<h2>بلدان المستخدمين</h2>{table(["البلد","الأجهزة","من الكل","نشطون (7 أيام)"], countries)}
+<div class="muted">يُحفظ رمز الدولة فقط (بدون عنوان IP). "غير معروف" = أجهزة لم يصلنا لها بلد بعد.</div>
 <h2>المستخدمون النشطون يومياً (آخر 14 يوم)</h2>{bars or '<div class="muted">—</div>'}
 <h2>التحميلات لكل منصة (7 أيام)</h2>{table(["المنصة","نجح","فشل","النجاح"], dl)}
 <h2>متوسط أزمنة المعالجة (7 أيام)</h2>{table(["المنصة","العدد","المعالجة قبل البدء","الزمن الكلي","معالجة (نتيجة مُعاد استخدامها)","معالجة (بدون)"], tm)}
@@ -88,3 +129,4 @@ th,td{{padding:8px 10px;text-align:right;border-bottom:1px solid #1D2B45}}th{{co
 <h2>الروابط الملصوقة لكل منصة (7 أيام)</h2>{table(["المنصة","العدد"], res[13])}
 <h2>إصدارات التطبيق</h2>{table(["الإصدار","الأجهزة"], res[6])}
 </body></html>"""
+
