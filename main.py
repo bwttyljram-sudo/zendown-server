@@ -24,7 +24,7 @@ DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "200"))        # messages 
 GLOBAL_AI_LIMIT = int(os.environ.get("GLOBAL_AI_LIMIT", "4000"))    # messages per day, all devices (protects the free AI quota)
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
-EVENTS = {"app_open", "link", "link_invalid", "dl_start", "dl_ok", "dl_fail", "caption", "ai"}
+EVENTS = {"app_open", "link", "link_invalid", "dl_start", "dl_ok", "dl_fail", "caption", "ai", "ping", "session"}
 
 
 @asynccontextmanager
@@ -98,6 +98,17 @@ def cut(v, n=120):
     return None if v is None else str(v)[:n]
 
 
+def country_of(headers, j=None):
+    """Two-letter country code: from the proxy header when present (Cloudflare etc.), else sent by the app (phone region).
+    Only the code is kept, never the IP address."""
+    for h in ("cf-ipcountry", "x-vercel-ip-country", "x-country-code"):
+        v = (headers.get(h) or "").strip().upper()
+        if re.fullmatch(r"[A-Z]{2}", v) and v not in ("XX", "T1"):
+            return v
+    v = str((j or {}).get("cc") or "").strip().upper()
+    return v if re.fullmatch(r"[A-Z]{2}", v) else None
+
+
 def to_int(v):
     try:
         return int(v)
@@ -122,10 +133,10 @@ async def register(req: Request):
         j = await req.json()
     except Exception:
         return JSONResponse({"error": "bad"}, status_code=400)
-    return await run_in_threadpool(_register, j, client_ip(req))
+    return await run_in_threadpool(_register, j, client_ip(req), country_of(req.headers, j))
 
 
-def _register(j, ip):
+def _register(j, ip, cc=None):
     if not db.configured():
         return JSONResponse({"error": "db_not_configured"}, status_code=503)
     if not rate_ok("reg:" + ip, 30, 3600):
@@ -136,9 +147,9 @@ def _register(j, ip):
             return JSONResponse({"error": "bad_iid"}, status_code=400)
         token = secrets.token_urlsafe(32)
         t = now_ms()
-        db.q("INSERT INTO devices (iid, tok, first_seen, last_seen, ver, os, sdk) VALUES (?,?,?,?,?,?,?) "
-             "ON CONFLICT(iid) DO UPDATE SET tok=excluded.tok, last_seen=excluded.last_seen, ver=excluded.ver, os=excluded.os, sdk=excluded.sdk",
-             [iid, sha(token), t, t, cut(j.get("ver"), 20), cut(j.get("os"), 20), to_int(j.get("sdk"))])
+        db.q("INSERT INTO devices (iid, tok, first_seen, last_seen, ver, os, sdk, cc) VALUES (?,?,?,?,?,?,?,?) "
+             "ON CONFLICT(iid) DO UPDATE SET tok=excluded.tok, last_seen=excluded.last_seen, ver=excluded.ver, os=excluded.os, sdk=excluded.sdk, cc=COALESCE(excluded.cc, devices.cc)",
+             [iid, sha(token), t, t, cut(j.get("ver"), 20), cut(j.get("os"), 20), to_int(j.get("sdk")), cc])
         return {"token": token}
     except Exception as e:
         print("register error:", e)
@@ -168,6 +179,8 @@ def _events(headers, j):
         for o in evs[:60]:
             if not isinstance(o, dict) or o.get("e") not in EVENTS:
                 continue
+            if o["e"] == "ping":            # heartbeat: only keeps "active now" fresh, nothing is stored
+                continue
             ts = to_int(o.get("t")) or t_now
             if abs(ts - t_now) > 2 * 86400_000:
                 ts = t_now
@@ -176,7 +189,7 @@ def _events(headers, j):
                            None if o.get("ok") is None else int(bool(o.get("ok"))),
                            to_int(o.get("prep_ms")), to_int(o.get("total_ms")), to_int(o.get("mb")),
                            None if o.get("reused") is None else int(bool(o.get("reused"))), cut(o.get("err"), 120)]))
-        stmts.append(("UPDATE devices SET last_seen = ? WHERE iid = ?", [t_now, iid]))
+        stmts.append(("UPDATE devices SET last_seen = ?, cc = COALESCE(?, cc) WHERE iid = ?", [t_now, country_of(headers, j), iid]))
         db.run(stmts)
         return {"ok": True, "n": len(stmts) - 1}
     except Exception as e:
@@ -366,4 +379,5 @@ async def admin_config(req: Request):
             "<p style='color:#888;font-size:13px'>Example:<br><code>" + _html.escape(CFG_HELP) + "</code><br>"
             "Changing the banner <b>id</b> shows it again to people who closed it. <b>until</b> = end time in ms (0 = no end).</p>")
     return HTMLResponse(page)
+
 
