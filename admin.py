@@ -72,6 +72,7 @@ def render() -> str:
         ("SELECT COUNT(*), AVG(total_ms), MAX(total_ms) FROM events WHERE e='session' AND total_ms > 0 AND ts >= ?", [d7]),   # 21
         ("SELECT COUNT(DISTINCT iid) FROM events WHERE e='session' AND ts >= ?", [d7]),     # 22
         ("SELECT cc, COUNT(*), SUM(CASE WHEN last_seen >= ? THEN 1 ELSE 0 END) FROM devices GROUP BY cc ORDER BY 2 DESC LIMIT 25", [d7]),  # 23
+        ("SELECT COALESCE(SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0) FROM events WHERE e='feedback' AND ts >= ?", [d7]),  # 24 thumbs up / down
     ])
     g = lambda i: res[i][0][0] if res[i] else 0
     ok7, fail7 = g(16), g(17)
@@ -95,7 +96,7 @@ def render() -> str:
              ("متوسط مدة الجلسة (7 أيام)", mins(avg_ms)), ("المثبّتون", g(0)), ("نشطون اليوم", g(1)), ("نشطون 7 أيام", g(2)), ("نشطون 30 يوم", g(3)),
              ("تثبيتات جديدة (24س)", g(4)), ("تثبيتات جديدة (7 أيام)", g(5)),
              ("تحميلات ناجحة (7 أيام)", ok7), ("نسبة النجاح (7 أيام)", rate),
-             ("رسائل زين اليوم", g(10)), ("رسائل زين (7 أيام)", g(11)), ("فشل زين (7 أيام)", g(12)), ("روابط غير مدعومة (7 أيام)", g(14))]
+             ("رسائل زين اليوم", g(10)), ("رسائل زين (7 أيام)", g(11)), ("فشل زين (7 أيام)", g(12)), ("تقييم زين 👍 (7 أيام)", (res[24][0][0] if res[24] else 0)), ("تقييم زين 👎 (7 أيام)", (res[24][0][1] if res[24] else 0)), ("روابط غير مدعومة (7 أيام)", g(14))]
     cards_html = "".join(f'<div class="card"><div class="n">{esc(v)}</div><div class="l">{esc(k)}</div></div>' for k, v in cards)
 
     dl = [(r[0], r[1], r[2], f"{100 * r[1] / (r[1] + r[2]):.0f}%" if r[1] + r[2] else "—") for r in res[7]]
@@ -129,4 +130,5 @@ th,td{{padding:8px 10px;text-align:right;border-bottom:1px solid #1D2B45}}th{{co
 <h2>الروابط الملصوقة لكل منصة (7 أيام)</h2>{table(["المنصة","العدد"], res[13])}
 <h2>إصدارات التطبيق</h2>{table(["الإصدار","الأجهزة"], res[6])}
 </body></html>"""
+
 
