@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 import db
+import search
 from prompt import system_prompt
 
 API_VERSION = 1
@@ -209,31 +210,52 @@ def global_count(day: str) -> int:
 
 
 def ask_model(messages):
-    """Tries each model in order; moves on when one is rate-limited or down."""
+    """Tries each model in order; moves on when one is rate-limited, too big, empty or down. Logs the real reason."""
     if not GROQ_KEY:
         return None
     for m in MODELS:
         for with_effort in ((True, False) if m.startswith("openai/gpt-oss") else (False,)):
-            body = {"model": m, "messages": messages, "temperature": 0.6, "max_tokens": 1800}
+            body = {"model": m, "messages": messages, "temperature": 0.5, "max_tokens": 2600}
             if with_effort:
                 body["reasoning_effort"] = "low"   # faster answers
             try:
                 r = requests.post("https://api.groq.com/openai/v1/chat/completions", json=body,
                                   headers={"Authorization": "Bearer " + GROQ_KEY}, timeout=40)
                 if r.status_code == 200:
-                    txt = (r.json()["choices"][0]["message"].get("content") or "").strip()
+                    ch = r.json()["choices"][0]
+                    txt = (ch["message"].get("content") or "").strip()
                     txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
                     if txt:
                         return txt
+                    print("ai model", m, "empty reply, finish:", ch.get("finish_reason"))
                     break
                 if r.status_code == 400 and with_effort:
                     continue          # that model does not accept the option: retry without it
-                print("ai model", m, "status", r.status_code)
-                break                 # 429 / 5xx → next model
+                print("ai model", m, "status", r.status_code, (r.text or "")[:160].replace("\n", " "))
+                break                 # 413 / 429 / 5xx -> next model
             except Exception as e:
                 print("ai model", m, "error", e)
                 break
     return None
+
+
+def trim_history(clean, budget=7000):
+    """Keeps the newest messages that fit in ~budget characters (the free AI quota counts tokens per minute).
+    The last message is always kept (cut if it alone is too long)."""
+    out, used = [], 0
+    for m in reversed(clean):
+        c = m["content"]
+        room = budget - used
+        if out and len(c) > room:
+            break
+        if len(c) > budget:
+            c = c[:budget]
+        out.append({"role": m["role"], "content": c})
+        used += len(c)
+    out.reverse()
+    while out and out[0]["role"] != "user":      # a conversation must start with the user
+        out.pop(0)
+    return out
 
 
 @app.post("/v1/chat")
@@ -265,7 +287,21 @@ def _chat(headers, j):
         used = used_rows[0][0] if used_rows else 0
         if used >= DAILY_AI_LIMIT or global_count(day) >= GLOBAL_AI_LIMIT:
             return JSONResponse({"error": "limit", "left": 0, "limit": DAILY_AI_LIMIT}, status_code=429)
-        reply = ask_model([{"role": "system", "content": system_prompt(lang)}] + clean)
+        clean = trim_history(clean)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        sysmsgs = [{"role": "system", "content": system_prompt(lang, today)}]
+        try:
+            ctx, failed = search.lookup(clean, iid)
+        except Exception as e:
+            print("search error:", type(e).__name__, e)
+            ctx, failed = "", False
+        if ctx:
+            sysmsgs.append({"role": "system", "content": "[search results] retrieved just now (" + today + "). Use if relevant, then name the source in one short closing line.\n" + ctx})
+        elif failed:
+            sysmsgs.append({"role": "system", "content": "[search results] The question needs current information but the search returned nothing. Do not guess current facts; say you could not verify the latest information."})
+        reply = ask_model(sysmsgs + clean)
+        if not reply and len(clean) > 1:
+            reply = ask_model(sysmsgs + clean[-1:])      # last resort: only the newest message
         if not reply:
             return JSONResponse({"error": "ai_unavailable"}, status_code=503)
         db.q("INSERT INTO ai_daily (iid, day, n) VALUES (?,?,1) ON CONFLICT(iid, day) DO UPDATE SET n = n + 1", [iid, day])
