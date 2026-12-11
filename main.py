@@ -25,7 +25,7 @@ DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "200"))        # messages 
 GLOBAL_AI_LIMIT = int(os.environ.get("GLOBAL_AI_LIMIT", "4000"))    # messages per day, all devices (protects the free AI quota)
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
-EVENTS = {"app_open", "link", "link_invalid", "dl_start", "dl_ok", "dl_fail", "caption", "ai", "ping", "session"}
+EVENTS = {"app_open", "link", "link_invalid", "dl_start", "dl_ok", "dl_fail", "caption", "ai", "ping", "session", "feedback"}
 
 
 @asynccontextmanager
@@ -415,5 +415,4 @@ async def admin_config(req: Request):
             "<p style='color:#888;font-size:13px'>Example:<br><code>" + _html.escape(CFG_HELP) + "</code><br>"
             "Changing the banner <b>id</b> shows it again to people who closed it. <b>until</b> = end time in ms (0 = no end).</p>")
     return HTMLResponse(page)
-
 
