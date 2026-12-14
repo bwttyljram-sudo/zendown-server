@@ -118,8 +118,10 @@ def search_section() -> str:
             ("SELECT layer, COUNT(*), COALESCE(AVG(ms),0), COALESCE(SUM(CASE WHEN n=0 THEN 1 ELSE 0 END),0) FROM search_log WHERE ts>=? GROUP BY layer ORDER BY 2 DESC", [d7]),
             ("SELECT datetime(ts/1000,'unixepoch'), q, fresh, layer, n, ms, err FROM search_log ORDER BY id DESC LIMIT 12", None),
             ("SELECT v FROM kv WHERE k=?", ["ls_" + search._today()]),
+            ("SELECT v FROM kv WHERE k=?", ["lst_" + search._today()]),
         ])
         used = int(res[3][0][0]) if res[3] else 0
+        toks = int(res[4][0][0]) if res[4] else 0
         today_n, avg = res[0][0][0], res[0][0][1]
 
         def tbl(head, rows):
@@ -130,7 +132,8 @@ def search_section() -> str:
 
         key = "جاهز ✓" if search.LANGSEARCH_KEY else "ناقص: LANGSEARCH_API_KEY"
         cards = [("عمليات بحث (24س)", today_n), ("متوسط الزمن", f"{avg / 1000:.1f}s"),
-                 ("LangSearch اليوم", f"{used} / {search.LANGSEARCH_DAY_CAP}"), ("مفتاح LangSearch", key)]
+                 ("LangSearch اليوم", f"{used} / {search.LANGSEARCH_DAY_CAP}"),
+                 ("توكنات LangSearch اليوم", f"{toks}" + (f" / {search.LANGSEARCH_DAY_TOKENS}" if search.LANGSEARCH_DAY_TOKENS else "")), ("مفتاح LangSearch", key)]
         ch = "".join(f'<div class="card" style="display:inline-block;min-width:130px;margin:4px"><div style="font-size:20px;font-weight:700">{esc(v)}</div><div class="m">{esc(k)}</div></div>' for k, v in cards)
         layers = [(r[0], r[1], f"{r[2] / 1000:.1f}s", r[3]) for r in res[1]]
         last = [(r[0], r[1], r[2], r[3], r[4], f"{r[5] / 1000:.1f}s", r[6]) for r in res[2]]
@@ -277,4 +280,5 @@ async def admin_ai_test(req: Request):
                         f"<label>صورة للتعديل (اختياري)</label><input id=file type=file accept='image/*'><input id=img name=img type=hidden>"
                         f"<img id=pv style='display:none;max-width:160px;margin-top:8px;border-radius:8px'><br><br><button>ولّد</button></form>"
                         f"{out}{TEST_JS}</body></html>")
+
 
