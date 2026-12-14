@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import html
+import json
 import os
 import secrets
 import time
@@ -15,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 import aiquota
 import db
 import imggen
+import search
 
 router = APIRouter()
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -99,10 +101,76 @@ def usage_html(model: str) -> str:
 def section_for_admin() -> str:
     """A small block for the main stats page."""
     try:
-        return ("<h2>الصور (FLUX)</h2>" + usage_html(imggen.KEY) +
-                '<div style="margin-top:8px"><a href="/admin/ai">إعدادات الحدود</a> · <a href="/admin/ai/test">تجربة توليد</a></div>')
+        img = ("<h2>الصور (FLUX)</h2>" + usage_html(imggen.KEY) +
+               '<div style="margin-top:8px"><a href="/admin/ai">إعدادات الحدود</a> · <a href="/admin/ai/test">تجربة توليد</a></div>')
     except Exception as e:
-        return f"<h2>الصور</h2><div class='muted'>غير متاح: {esc(str(e)[:120])}</div>"
+        img = f"<h2>الصور</h2><div class='muted'>غير متاح: {esc(str(e)[:120])}</div>"
+    return img + search_section()
+
+
+# ------------------------------------------------------------------ search stats + test page
+def search_section() -> str:
+    try:
+        now = int(time.time() * 1000)
+        d1, d7 = now - 86400_000, now - 7 * 86400_000
+        res = db.run([
+            ("SELECT COUNT(*), COALESCE(AVG(ms),0) FROM search_log WHERE ts>=?", [d1]),
+            ("SELECT layer, COUNT(*), COALESCE(AVG(ms),0), COALESCE(SUM(CASE WHEN n=0 THEN 1 ELSE 0 END),0) FROM search_log WHERE ts>=? GROUP BY layer ORDER BY 2 DESC", [d7]),
+            ("SELECT datetime(ts/1000,'unixepoch'), q, fresh, layer, n, ms, err FROM search_log ORDER BY id DESC LIMIT 12", None),
+            ("SELECT v FROM kv WHERE k=?", ["ls_" + search._today()]),
+        ])
+        used = int(res[3][0][0]) if res[3] else 0
+        today_n, avg = res[0][0][0], res[0][0][1]
+
+        def tbl(head, rows):
+            if not rows:
+                return '<div class="m">—</div>'
+            return "<table><tr>" + "".join(f"<th>{esc(h)}</th>" for h in head) + "</tr>" + "".join(
+                "<tr>" + "".join(f"<td>{esc(c)}</td>" for c in r) + "</tr>" for r in rows) + "</table>"
+
+        key = "جاهز ✓" if search.LANGSEARCH_KEY else "ناقص: LANGSEARCH_API_KEY"
+        cards = [("عمليات بحث (24س)", today_n), ("متوسط الزمن", f"{avg / 1000:.1f}s"),
+                 ("LangSearch اليوم", f"{used} / {search.LANGSEARCH_DAY_CAP}"), ("مفتاح LangSearch", key)]
+        ch = "".join(f'<div class="card" style="display:inline-block;min-width:130px;margin:4px"><div style="font-size:20px;font-weight:700">{esc(v)}</div><div class="m">{esc(k)}</div></div>' for k, v in cards)
+        layers = [(r[0], r[1], f"{r[2] / 1000:.1f}s", r[3]) for r in res[1]]
+        last = [(r[0], r[1], r[2], r[3], r[4], f"{r[5] / 1000:.1f}s", r[6]) for r in res[2]]
+        return ("<h2>البحث (LangSearch)</h2>" + ch + "<h2>الطبقات (7 أيام)</h2>" + tbl(["الطبقة", "العدد", "الزمن", "بدون نتائج"], layers) +
+                "<h2>آخر عمليات البحث</h2>" + tbl(["الوقت (UTC)", "الاستعلام", "الفلتر", "الطبقة", "نتائج", "الزمن", "خطأ"], last) +
+                '<div style="margin-top:8px"><a href="/admin/search">تجربة بحث</a></div>')
+    except Exception as e:
+        return f"<h2>البحث</h2><div class='m'>غير متاح: {esc(str(e)[:120])}</div>"
+
+
+@router.api_route("/admin/search", methods=["GET"], response_class=HTMLResponse)
+async def admin_search(req: Request):
+    if not _ok(req):
+        return _deny()
+    q = (req.query_params.get("q") or "").strip()[:300]
+    prev = (req.query_params.get("prev") or "").strip()[:300]
+    out = ""
+    if q:
+        msgs = ([{"role": "user", "content": prev}, {"role": "assistant", "content": "..."}] if prev else []) + [{"role": "user", "content": q}]
+        trace = {}
+        t0 = time.time()
+        try:
+            r = await run_in_threadpool(search.lookup2, msgs, "admin-test", trace)
+        except Exception as e:
+            r = None
+            out += f"<p class=r>خطأ: {esc(type(e).__name__)} {esc(str(e)[:150])}</p>"
+        pl = trace.get("planner")
+        out += "<div class=card><b>المخطِّط</b><pre style='white-space:pre-wrap;direction:ltr'>" + esc(json.dumps(pl, ensure_ascii=False, indent=1) if pl else "غير متاح (استُخدمت القواعد البسيطة)") + "</pre>"
+        out += f"<div class=m>القرار: {esc(trace.get('decision', 'بحث'))} · الاستعلام: {esc(trace.get('query', ''))} · الفلتر: {esc(trace.get('freshness', ''))} · الطبقة: {esc(trace.get('layer', ''))} · {trace.get('ms', int((time.time() - t0) * 1000)) / 1000:.1f}s {esc(trace.get('err', ''))}</div></div>"
+        for it in trace.get("results", []) or []:
+            out += (f"<div class=card><a href='{esc(it.get('url'))}' target=_blank>{esc(it.get('title'))}</a> <span class=m>{esc(it.get('date'))}</span>"
+                    f"<div class=m style='color:#dde'>{esc((it.get('text') or '')[:350])}</div></div>")
+        for im in trace.get("images", []) or []:
+            out += f"<div class=card><img src='{esc(im.get('url'))}' style='max-width:240px;border-radius:10px'><div class=m>{esc(im.get('title'))} — {esc(im.get('credit'))}</div></div>"
+        if r and r.get("ctx"):
+            out += "<h2>ما يصل إلى الذكاء الاصطناعي</h2><pre style='white-space:pre-wrap;font-size:12px'>" + esc(r["ctx"]) + "</pre>"
+    return HTMLResponse(f"<!doctype html><html dir=rtl lang=ar><head>{STYLE}<title>تجربة بحث</title></head><body>"
+                        f"<h1>تجربة بحث</h1><div class=m><a href='/admin'>← الإحصائيات</a> · يمر السؤال بنفس مسار زين (المخطِّط ثم الطبقات).</div>"
+                        f"<form class=card><label>السؤال</label><input name=q style='width:100%' value=\"{esc(q)}\">"
+                        f"<label>الرسالة السابقة (اختياري، لتجربة المتابعة)</label><input name=prev style='width:100%' value=\"{esc(prev)}\"><br><br><button>ابحث</button></form>{out}</body></html>")
 
 
 # ------------------------------------------------------------------ /admin/ai : limits
@@ -209,3 +277,4 @@ async def admin_ai_test(req: Request):
                         f"<label>صورة للتعديل (اختياري)</label><input id=file type=file accept='image/*'><input id=img name=img type=hidden>"
                         f"<img id=pv style='display:none;max-width:160px;margin-top:8px;border-radius:8px'><br><br><button>ولّد</button></form>"
                         f"{out}{TEST_JS}</body></html>")
+
