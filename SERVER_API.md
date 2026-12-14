@@ -27,3 +27,10 @@ Replies (HTTP 200 unless noted):
 - errors: 403 `disabled`/`edit_disabled` (mode=image while not public), 429 `quota_user` | `quota_ip` | `quota_global` | `slow_down`, 413 `image_too_big`, 400 `bad_image`, 502 `draw_failed`, 503 `ai_unavailable`.
 App rule: call it only when the image icon is on (mode `image`) or a keyword prefilter matches (mode `auto`); `/v1/config` has `flags.img` = true only when the feature is public.
 Zen's chat prompt says "I can create/edit images" only while `public` is on, otherwise "coming soon".
+
+## Search upgrade (2026-12-15) — LangSearch
+Env (Render): `LANGSEARCH_API_KEY` (main web layer). Optional: `LANGSEARCH_DAY_CAP` (400/day), `SEARCH_USER_DAILY` (15 web searches per device/day), `SEARCH_PLANNER=0` (turn the query planner off), `PLANNER_MODELS`, `TAVILY_API_KEY`, `SEARCH_ENABLED=0`. Gemini search is OFF unless `GEMINI_SEARCH=1`.
+Flow: gate -> planner (small model: search? clean query, freshness oneDay/oneWeek/oneMonth/oneYear/date/range, entity) -> layers (fresh: LangSearch -> Tavily -> DuckDuckGo -> Wikipedia; stable: Wikipedia -> LangSearch -> ...) -> numbered sources (max 4, 1000 chars each, 4800 total) to the AI.
+/v1/chat reply may now also contain `sources: [{n,title,url,date}]` and `images: [{url,title,page,credit}]` (one Wikipedia picture for the main entity). Old app versions ignore both.
+Admin: /admin/search?q=... (planner output, layer, results, what the AI receives) and a "البحث" block on /admin (usage, layers, last queries).
+
