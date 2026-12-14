@@ -14,7 +14,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+import aiadmin
+import aiquota
 import db
+import imggen
 import search
 from prompt import system_prompt
 
@@ -33,6 +36,7 @@ async def lifespan(app):
     try:
         if db.configured():
             db.init()
+            aiquota.init()
             db.q("DELETE FROM events WHERE ts < ?", [int((time.time() - 90 * 86400) * 1000)])
     except Exception as e:
         print("startup db error:", e)
@@ -289,7 +293,7 @@ def _chat(headers, j):
             return JSONResponse({"error": "limit", "left": 0, "limit": DAILY_AI_LIMIT}, status_code=429)
         clean = trim_history(clean)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        sysmsgs = [{"role": "system", "content": system_prompt(lang, today)}]
+        sysmsgs = [{"role": "system", "content": system_prompt(lang, today, imggen.public_on())}]
         try:
             ctx, failed = search.lookup(clean, iid)
         except Exception as e:
@@ -310,6 +314,31 @@ def _chat(headers, j):
     except Exception as e:
         print("chat error:", e)
         return JSONResponse({"error": "server"}, status_code=500)
+
+
+# ------------------------------------------------------------------ images
+@app.post("/v1/image")
+async def image(req: Request):
+    try:
+        j = await req.json()
+    except Exception:
+        return JSONResponse({"error": "bad"}, status_code=400)
+    return await run_in_threadpool(_image, req.headers, j, client_ip(req))
+
+
+def _image(headers, j, ip):
+    try:
+        iid = auth(headers)
+        if not iid:
+            return JSONResponse({"error": "auth"}, status_code=401)
+        res, status = imggen.handle(iid, sha(ip)[:16], j if isinstance(j, dict) else {}, ask_model, rate_ok)
+        return JSONResponse(res, status_code=status)
+    except Exception as e:
+        print("image error:", type(e).__name__, e)
+        return JSONResponse({"error": "server"}, status_code=500)
+
+
+app.include_router(aiadmin.router)
 
 
 # ------------------------------------------------------------------ admin dashboard
@@ -377,7 +406,16 @@ def _cfg_get() -> str:
 @app.get("/v1/config")
 def get_config():
     try:
-        return JSONResponse(json.loads(_cfg_get()), headers={"Cache-Control": "max-age=60"})
+        cfg = json.loads(_cfg_get())
+        if not isinstance(cfg, dict):
+            cfg = {}
+        fl = cfg.get("flags") if isinstance(cfg.get("flags"), dict) else {}
+        try:                                    # the app shows the image icon only while this is true
+            fl["img"] = bool(imggen.public_on())
+        except Exception:
+            fl["img"] = False
+        cfg["flags"] = fl
+        return JSONResponse(cfg, headers={"Cache-Control": "max-age=60"})
     except Exception:
         return JSONResponse({})
 
