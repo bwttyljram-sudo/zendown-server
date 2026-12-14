@@ -1,10 +1,15 @@
-"""Web grounding for Zen. Free layers, all optional except Wikipedia.
+"""Web grounding for Zen.
 
-Order: Wikipedia first (Arabic wiki for Arabic questions, else English). For time-sensitive questions
-(news, prices, scores, "today", "latest"...) or when Wikipedia has nothing useful, the fallbacks run:
-Tavily (TAVILY_API_KEY) -> Gemini with Google Search (GEMINI_API_KEY) -> DuckDuckGo (no key, unofficial).
-Every layer is wrapped in try/except: a failure never breaks the chat, Zen just answers without it.
-Keys live only in Render environment variables."""
+Flow of lookup2():
+  1. cheap gate (skip greetings / app questions)
+  2. PLANNER: one short call to a small model -> {search?, query, freshness, entity}. If it fails we fall back to simple rules.
+  3. LAYERS (each wrapped in try/except, a failure never breaks the chat):
+       fresh/dated question : LangSearch -> Tavily (optional) -> DuckDuckGo -> Wikipedia (last resort)
+       stable question      : Wikipedia -> LangSearch -> Tavily (optional) -> DuckDuckGo
+  4. numbered, trimmed source block for the AI + structured sources + an optional Wikipedia picture for the main entity.
+Keys live only in Render environment variables: LANGSEARCH_API_KEY (main), TAVILY_API_KEY (optional).
+"""
+import json
 import os
 import re
 import threading
@@ -15,19 +20,35 @@ import requests
 
 import db
 
+LANGSEARCH_KEY = os.environ.get("LANGSEARCH_API_KEY", "").strip()
+LANGSEARCH_DAY_CAP = int(os.environ.get("LANGSEARCH_DAY_CAP", "400"))      # searches per day, all users
 TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_SEARCH = os.environ.get("GEMINI_SEARCH", "0") == "1"                # off by default: Gemini is not used for search now
 GEMINI_MODEL = os.environ.get("GEMINI_SEARCH_MODEL", "gemini-2.5-flash")
 SEARCH_ENABLED = os.environ.get("SEARCH_ENABLED", "1") != "0"
-PAID_PER_USER_DAY = int(os.environ.get("SEARCH_USER_DAILY", "10"))       # fallback-layer searches per device per day
-TAVILY_MONTH_CAP = int(os.environ.get("TAVILY_MONTH_CAP", "900"))        # stay under the free tier
+PLANNER_ENABLED = os.environ.get("SEARCH_PLANNER", "1") != "0"
+PLANNER_MODELS = [m.strip() for m in os.environ.get("PLANNER_MODELS", "openai/gpt-oss-20b,qwen/qwen3-32b").split(",") if m.strip()]
+PAID_PER_USER_DAY = int(os.environ.get("SEARCH_USER_DAILY", "15"))         # web searches per device per day
+TAVILY_MONTH_CAP = int(os.environ.get("TAVILY_MONTH_CAP", "900"))
 GEMINI_DAY_CAP = int(os.environ.get("GEMINI_DAY_CAP", "200"))
 UA = {"User-Agent": "ZenDownServer/1.0 (https://t.me/ZenoX_ToX; zen assistant)"}
 
+MAX_SOURCES = 4
+EXCERPT = 1000          # characters per source sent to the AI
+CTX_MAX = 4800          # characters in the whole source block (the free AI quota counts tokens per minute)
+
 _cache = {}
 _lock = threading.Lock()
-_user = {}      # (iid, day) -> paid searches used
+_user = {}      # (iid, day) -> web searches used
 _gem = {"day": "", "n": 0}
+_ls = {"cool": 0.0}     # LangSearch cool-down after 429
+_ask = {"fn": None}     # set by main: the AI call used by the planner
+
+
+def set_ask(fn):
+    _ask["fn"] = fn
+
 
 AR = re.compile(r"[؀-ۿ]")
 FRESH = re.compile(
@@ -38,6 +59,7 @@ SKIP = re.compile(
     r"(^|\s)(مرحبا|هلا|السلام|شلونك|شخبارك|كيفك|شكرا|شكراً|تسلم|hi|hello|hey|thanks|thank you)(\s|$|[!.؟?])", re.I)
 APP = re.compile(
     r"(تحميل|حمّل|حمل|تطبيق|زين|مقطع|رابط|جودة|فيديو|مونتاج|تعديل|فلتر|اعدادات|إعدادات|\[app context\]|download|app|video|clip|quality|edit|trim|filter)", re.I)
+FRESH_OK = re.compile(r"^(noLimit|oneDay|oneWeek|oneMonth|oneYear|\d{4}-\d{2}-\d{2}(\.\.\d{4}-\d{2}-\d{2})?)$")
 
 
 def _today():
@@ -61,12 +83,28 @@ def should_search(q):
 
 
 def build_query(msgs):
-    """Last user message; a short follow-up ('how old is he?') gets the previous user message prepended."""
+    """Fallback query: last user message; a short follow-up gets the previous user message prepended."""
     users = [m["content"] for m in msgs if m["role"] == "user"]
     q = re.sub(r"\s+", " ", users[-1]).strip()[:300]
     if len(q) < 28 and len(users) > 1:
         q = (re.sub(r"\s+", " ", users[-2]).strip()[:200] + " " + q).strip()
     return q
+
+
+def init():
+    db.run([
+        ("CREATE TABLE IF NOT EXISTS search_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, iid TEXT, q TEXT, fresh TEXT, "
+         "layer TEXT, n INTEGER, ms INTEGER, planner INTEGER, img INTEGER, err TEXT)", None),
+        ("CREATE INDEX IF NOT EXISTS search_log_ts ON search_log(ts)", None),
+    ])
+
+
+def _log(iid, q, fresh, layer, n, ms, planner, img, err=""):
+    try:
+        db.q("INSERT INTO search_log (ts, iid, q, fresh, layer, n, ms, planner, img, err) VALUES (?,?,?,?,?,?,?,?,?,?)",
+             [int(time.time() * 1000), (iid or "")[:8], q[:160], fresh, layer, n, ms, 1 if planner else 0, 1 if img else 0, (err or "")[:120]])
+    except Exception as e:
+        print("search_log error:", e)
 
 
 def _cget(key):
@@ -85,7 +123,71 @@ def _cput(key, val):
         _cache[key] = (time.time(), val)
 
 
-# ---------- layers ----------
+# ---------------------------------------------------------------- planner
+PLAN_SYSTEM = (
+    "You prepare web searches for an assistant. Read the conversation and answer with ONE JSON object only:\n"
+    '{"search":true|false,"query":"...","freshness":"noLimit|oneDay|oneWeek|oneMonth|oneYear|YYYY-MM-DD|YYYY-MM-DD..YYYY-MM-DD","entity":"..."}\n'
+    "- search=true when the answer depends on facts that can change or that you cannot be sure of: news, prices, scores, who currently holds a role, "
+    "net worth, releases, versions, laws, dates of events, statistics, anything after 2024, or specific facts about a person/place/company/product. "
+    "search=false for greetings, thanks, opinions, creative writing, coding, maths, translation, life advice, and questions about how a video-downloading app works.\n"
+    "- query: a clean search query (no filler words like 'I have a question'), in the language most likely to find good results "
+    "(English for global topics, Arabic for Arabic-world topics). Resolve pronouns/follow-ups from the earlier messages.\n"
+    "- freshness: oneDay for 'today/now/latest news', oneWeek for 'this week', oneMonth for 'recent', oneYear for 'this year', "
+    "a single date for 'on <date>' and a range for 'between/last N days' (convert relative dates using TODAY). noLimit when time does not matter. "
+    "For anything about 'current/now/latest' status prefer oneMonth or oneYear rather than noLimit.\n"
+    "- entity: the exact English Wikipedia title of ONE well-known person, place, company, animal, landmark or product the question is mainly about "
+    "(for a picture), else an empty string."
+)
+
+
+def plan(msgs):
+    """Returns dict(search, query, freshness, entity) or None when the planner is unavailable."""
+    fn = _ask["fn"]
+    if not PLANNER_ENABLED or fn is None:
+        return None
+    convo = []
+    for m in msgs[-4:]:
+        convo.append(("USER: " if m["role"] == "user" else "ASSISTANT: ") + re.sub(r"\s+", " ", m["content"])[:350])
+    msg = [{"role": "system", "content": PLAN_SYSTEM + "\nTODAY: " + _today()},
+           {"role": "user", "content": "\n".join(convo)}]
+    try:
+        out = fn(msg, PLANNER_MODELS, 700)
+    except Exception as e:
+        print("planner error:", e)
+        return None
+    if not out:
+        return None
+    m = re.search(r"\{.*\}", out, re.S)
+    if not m:
+        return None
+    try:
+        j = json.loads(m.group(0))
+    except Exception:
+        return None
+    if not isinstance(j, dict):
+        return None
+    fr = str(j.get("freshness") or "noLimit").strip()
+    if not FRESH_OK.match(fr):
+        fr = "noLimit"
+    if ".." in fr:                                   # a range: make sure it is valid and not in the future
+        a, b = fr.split("..")
+        try:
+            da, db_ = datetime.strptime(a, "%Y-%m-%d"), datetime.strptime(b, "%Y-%m-%d")
+            if da > db_:
+                da, db_ = db_, da
+            fr = da.strftime("%Y-%m-%d") + ".." + min(db_, datetime.now(timezone.utc).replace(tzinfo=None)).strftime("%Y-%m-%d")
+        except Exception:
+            fr = "noLimit"
+    elif re.match(r"^\d{4}-", fr):
+        try:
+            datetime.strptime(fr, "%Y-%m-%d")
+        except Exception:
+            fr = "noLimit"
+    q = re.sub(r"\s+", " ", str(j.get("query") or "")).strip()[:200]
+    return {"search": bool(j.get("search")), "query": q, "freshness": fr, "entity": str(j.get("entity") or "").strip()[:80]}
+
+
+# ---------------------------------------------------------------- layers
 def wikipedia(q, lang):
     out = []
     for lg in ([lang, "en" if lang == "ar" else "ar"]):
@@ -96,27 +198,91 @@ def wikipedia(q, lang):
         for p in sorted(pages.values(), key=lambda p: p.get("index", 9))[:2]:
             ext = (p.get("extract") or "").strip()
             if ext:
-                out.append({"title": p.get("title", ""), "text": ext,
+                out.append({"title": p.get("title", ""), "text": ext, "date": "",
                             "url": f"https://{lg}.wikipedia.org/wiki/" + p.get("title", "").replace(" ", "_")})
         if out:
-            break          # only fall to the other-language wiki if the first had nothing
+            break
     return out, "ويكيبيديا"
+
+
+def wiki_image(entity):
+    """One picture for a well-known entity from Wikipedia (free, with the article link as the credit). Returns dict or None."""
+    if not entity:
+        return None
+    key = "img:" + entity.lower()
+    hit = _cget(key)
+    if hit is not None:
+        return hit or None
+    res = None
+    try:
+        r = requests.get("https://en.wikipedia.org/w/api.php", headers=UA, timeout=6, params={
+            "action": "query", "format": "json", "redirects": 1, "titles": entity,
+            "prop": "pageimages|info", "piprop": "thumbnail", "pithumbsize": 640, "inprop": "url"})
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        for p in pages.values():
+            th = (p.get("thumbnail") or {}).get("source")
+            if th and "missing" not in p:
+                res = {"url": th, "title": p.get("title", entity), "page": p.get("fullurl", ""), "credit": "Wikipedia"}
+                break
+    except Exception as e:
+        print("wiki image error:", type(e).__name__, e)
+    _cput(key, res or "")
+    return res
 
 
 def _month():
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
-def _tavily_used():
+def _kv_count(k):
     try:
-        rows = db.q("SELECT v FROM kv WHERE k = ?", ["tavily_" + _month()])
+        rows = db.q("SELECT v FROM kv WHERE k = ?", [k])
         return int(rows[0][0]) if rows else 0
     except Exception:
         return 0
 
 
+def _kv_inc(k):
+    try:
+        db.q("INSERT INTO kv (k, v) VALUES (?, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1", [k])
+    except Exception:
+        pass
+
+
+def langsearch(q, freshness="noLimit"):
+    """Main web layer. Returns (items, label)."""
+    if not LANGSEARCH_KEY or time.time() < _ls["cool"]:
+        return [], ""
+    if _kv_count("ls_" + _today()) >= LANGSEARCH_DAY_CAP:
+        print("langsearch: daily cap reached")
+        return [], ""
+    body = {"query": q[:300], "count": 5, "contents": {"text": {"maxCharacters": 1200}}}
+    if freshness and freshness != "noLimit":
+        body["freshness"] = freshness
+    r = requests.post("https://api.langsearch.com/v1/web-search", timeout=14,
+                      headers={"Authorization": "Bearer " + LANGSEARCH_KEY, "Content-Type": "application/json"}, json=body)
+    if r.status_code == 429:
+        _ls["cool"] = time.time() + 60
+        print("langsearch 429: cooling down 60s")
+        return [], ""
+    if r.status_code != 200:
+        print("langsearch status", r.status_code, (r.text or "")[:160].replace("\n", " "))
+        return [], ""
+    _kv_inc("ls_" + _today())
+    j = r.json()
+    vals = (((j.get("data") or {}).get("webPages") or {}).get("value")) or []
+    out = []
+    for x in vals:
+        txt = (x.get("text") or x.get("snippet") or "").strip()
+        if not txt or not x.get("url"):
+            continue
+        out.append({"title": (x.get("name") or x.get("displayUrl") or "").strip(), "text": re.sub(r"\s+", " ", txt),
+                    "date": str(x.get("datePublished") or "")[:10], "url": x["url"]})
+    return out, "الويب"
+
+
 def tavily(q):
-    if not TAVILY_KEY or _tavily_used() >= TAVILY_MONTH_CAP:
+    if not TAVILY_KEY or _kv_count("tavily_" + _month()) >= TAVILY_MONTH_CAP:
         return [], ""
     r = requests.post("https://api.tavily.com/search", timeout=12,
                       headers={"Authorization": "Bearer " + TAVILY_KEY},
@@ -124,17 +290,14 @@ def tavily(q):
     if r.status_code != 200:
         print("tavily status", r.status_code)
         return [], ""
-    try:
-        db.q("INSERT INTO kv (k, v) VALUES (?, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1", ["tavily_" + _month()])
-    except Exception:
-        pass
-    res = [{"title": x.get("title", ""), "text": (x.get("content") or "")[:700], "url": x.get("url", "")}
+    _kv_inc("tavily_" + _month())
+    res = [{"title": x.get("title", ""), "text": (x.get("content") or "")[:700], "date": "", "url": x.get("url", "")}
            for x in (r.json().get("results") or [])]
     return res, "الويب"
 
 
 def gemini(q):
-    if not GEMINI_KEY:
+    if not GEMINI_KEY or not GEMINI_SEARCH:
         return [], ""
     with _lock:
         if _gem["day"] != _today():
@@ -152,7 +315,7 @@ def gemini(q):
         return [], ""
     c = (r.json().get("candidates") or [{}])[0]
     txt = "".join(p.get("text", "") for p in (c.get("content") or {}).get("parts", [])).strip()
-    return ([{"title": "Google Search", "text": txt[:1200], "url": ""}] if txt else []), "الويب"
+    return ([{"title": "Google Search", "text": txt[:1200], "date": "", "url": ""}] if txt else []), "الويب"
 
 
 def duckduckgo(q):
@@ -165,7 +328,7 @@ def duckduckgo(q):
             return [], ""
     with DDGS() as d:
         rs = list(d.text(q, max_results=4))
-    res = [{"title": x.get("title", ""), "text": (x.get("body") or "")[:600], "url": x.get("href", "")} for x in rs]
+    res = [{"title": x.get("title", ""), "text": (x.get("body") or "")[:600], "date": "", "url": x.get("href", "")} for x in rs]
     return res, "الويب"
 
 
@@ -181,45 +344,94 @@ def _allow_paid(iid):
     return True
 
 
-def lookup(msgs, iid=""):
-    """Returns (context_text, fresh_failed). context_text is '' when nothing useful was found."""
+# ---------------------------------------------------------------- orchestration
+def format_block(items, src, freshness, query):
+    lines = []
+    for n, it in enumerate(items[:MAX_SOURCES], 1):
+        head = f"[{n}] {it['title']}" + (f" · {it['date']}" if it.get("date") else "") + (f" · {it['url']}" if it.get("url") else "")
+        lines.append(head + "\n" + it["text"][:EXCERPT])
+    body = "\n\n".join(lines)[:CTX_MAX]
+    return (f"SOURCE TYPE: {src}\nSEARCH QUERY: {query}" + (f"\nTIME FILTER: {freshness}" if freshness != "noLimit" else "") + "\n" + body)
+
+
+def _images(entity):
+    try:
+        im = wiki_image(entity) if entity else None
+    except Exception:
+        im = None
+    return [im] if im else []
+
+
+def lookup2(msgs, iid="", trace=None):
+    """Returns dict: ctx, failed, images, sources. `trace` (a dict) gets debug info for the admin test page."""
+    out = {"ctx": "", "failed": False, "images": [], "sources": []}
     users = [m for m in msgs if m["role"] == "user"]
     if not users or not should_search(users[-1]["content"]):
-        return "", False
-    q = build_query(msgs)
-    fresh = is_fresh(users[-1]["content"])
-    key = q.lower()
+        if trace is not None:
+            trace["decision"] = "gate: no search (greeting / app question / too short)"
+        return out
+    t0 = time.time()
+    last = users[-1]["content"]
+    fresh_rule = is_fresh(last)
+    pl = plan(msgs) if PLANNER_ENABLED else None
+    if pl is not None and not pl["search"] and not fresh_rule:
+        if trace is not None:
+            trace.update(planner=pl, decision="planner: no search")
+        return out
+    q = (pl or {}).get("query") or build_query(msgs)
+    freshness = (pl or {}).get("freshness") or ("oneMonth" if fresh_rule else "noLimit")
+    entity = (pl or {}).get("entity") or ""
+    fresh = fresh_rule or freshness != "noLimit"
+    key = (q + "|" + freshness).lower()
     hit = _cget(key)
     if hit is not None:
-        return hit, (fresh and not hit)
+        out.update(ctx=hit["ctx"], failed=hit["failed"], sources=hit["sources"], images=_images(entity))
+        if trace is not None:
+            trace.update(planner=pl, query=q, freshness=freshness, entity=entity, layer="cache", ms=0)
+        return out
     lang = "ar" if AR.search(q) else "en"
-    items, src = [], ""
     layers = []
     if not fresh:
-        layers.append(lambda: wikipedia(q, lang))
-    layers += [lambda: tavily(q), lambda: gemini(q), lambda: duckduckgo(q)]
+        layers.append(("wikipedia", lambda: wikipedia(q, lang), False))
+    layers += [("langsearch", lambda: langsearch(q, freshness), True), ("tavily", lambda: tavily(q), True),
+               ("gemini", lambda: gemini(q), False), ("duckduckgo", lambda: duckduckgo(q), True)]
     if fresh:
-        layers.append(lambda: wikipedia(q, lang))      # last resort for fresh topics: better old context than none
-    for i, fn in enumerate(layers):
-        is_wiki = (not fresh and i == 0) or (fresh and i == len(layers) - 1)
-        if not is_wiki and not _allow_paid(iid):
+        layers.append(("wikipedia", lambda: wikipedia(q, lang), False))     # last resort for fresh topics
+    items, src, used, err = [], "", "", ""
+    for name, fn, paid in layers:
+        if paid and not _allow_paid(iid):
             continue
         try:
             items, src = fn()
         except Exception as e:
-            print("search layer error:", type(e).__name__, e)
+            err = f"{name}: {type(e).__name__}"
+            print("search layer error:", err, e)
             continue
         if items:
+            used = name
             break
+    imgs = _images(entity)
+    ms = int((time.time() - t0) * 1000)
+    if trace is not None:
+        trace.update(planner=pl, query=q, freshness=freshness, entity=entity, layer=used or "none", ms=ms,
+                     results=items[:MAX_SOURCES], images=imgs, err=err)
+    _log(iid, q, freshness, used or "none", len(items), ms, pl is not None, bool(imgs), err)
     if not items:
-        _cput(key, "")
-        return "", fresh
-    lines = []
-    for n, it in enumerate(items[:4], 1):
-        lines.append(f"[{n}] {it['title']}: {it['text']}" + (f" ({it['url']})" if it.get("url") else ""))
-    ctx = "\n".join(lines)[:3200]
-    ctx = f"SOURCE: {src}\n" + ctx
+        _cput(key, {"ctx": "", "failed": fresh, "sources": []})
+        out.update(failed=fresh, images=imgs)
+        return out
+    ctx = format_block(items, src, freshness, q)
     if fresh and src == "ويكيبيديا":
         ctx += "\nNOTE: this is an encyclopedia page and may be outdated for current events; say so."
-    _cput(key, ctx)
-    return ctx, False
+    sources = [{"n": n, "title": it["title"][:120], "url": it.get("url", ""), "date": it.get("date", "")}
+               for n, it in enumerate(items[:MAX_SOURCES], 1)]
+    _cput(key, {"ctx": ctx, "failed": False, "sources": sources})
+    out.update(ctx=ctx, sources=sources, images=imgs)
+    return out
+
+
+def lookup(msgs, iid=""):
+    """Backward-compatible wrapper: (context_text, fresh_failed)."""
+    r = lookup2(msgs, iid)
+    return r["ctx"], r["failed"]
+
