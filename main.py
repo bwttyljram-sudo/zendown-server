@@ -37,6 +37,7 @@ async def lifespan(app):
         if db.configured():
             db.init()
             aiquota.init()
+            search.init()
             db.q("DELETE FROM events WHERE ts < ?", [int((time.time() - 90 * 86400) * 1000)])
     except Exception as e:
         print("startup db error:", e)
@@ -213,13 +214,14 @@ def global_count(day: str) -> int:
     return _glob["n"]
 
 
-def ask_model(messages):
-    """Tries each model in order; moves on when one is rate-limited, too big, empty or down. Logs the real reason."""
+def ask_model(messages, models=None, max_tokens=2600):
+    """Tries each model in order; moves on when one is rate-limited, too big, empty or down. Logs the real reason.
+    `models` / `max_tokens` let small helper calls (search planner, image reader) use a lighter setup."""
     if not GROQ_KEY:
         return None
-    for m in MODELS:
+    for m in (models or MODELS):
         for with_effort in ((True, False) if m.startswith("openai/gpt-oss") else (False,)):
-            body = {"model": m, "messages": messages, "temperature": 0.5, "max_tokens": 2600}
+            body = {"model": m, "messages": messages, "temperature": 0.5, "max_tokens": max_tokens}
             if with_effort:
                 body["reasoning_effort"] = "low"   # faster answers
             try:
@@ -241,6 +243,9 @@ def ask_model(messages):
                 print("ai model", m, "error", e)
                 break
     return None
+
+
+search.set_ask(ask_model)
 
 
 def trim_history(clean, budget=7000):
@@ -295,12 +300,13 @@ def _chat(headers, j):
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         sysmsgs = [{"role": "system", "content": system_prompt(lang, today, imggen.public_on())}]
         try:
-            ctx, failed = search.lookup(clean, iid)
+            sr = search.lookup2(clean, iid)
         except Exception as e:
             print("search error:", type(e).__name__, e)
-            ctx, failed = "", False
+            sr = {"ctx": "", "failed": False, "images": [], "sources": []}
+        ctx, failed = sr["ctx"], sr["failed"]
         if ctx:
-            sysmsgs.append({"role": "system", "content": "[search results] retrieved just now (" + today + "). Use if relevant, then name the source in one short closing line.\n" + ctx})
+            sysmsgs.append({"role": "system", "content": "[search results] retrieved just now (" + today + "). Numbered sources follow. Base the answer on them when relevant, cite with [1], [2] inside the text, and finish with a short 'المصادر' list of markdown links using ONLY the urls given here (never invent a link). If the sources disagree or look old, say so.\n" + ctx})
         elif failed:
             sysmsgs.append({"role": "system", "content": "[search results] The question needs current information but the search returned nothing. Do not guess current facts; say you could not verify the latest information."})
         reply = ask_model(sysmsgs + clean)
@@ -310,7 +316,12 @@ def _chat(headers, j):
             return JSONResponse({"error": "ai_unavailable"}, status_code=503)
         db.q("INSERT INTO ai_daily (iid, day, n) VALUES (?,?,1) ON CONFLICT(iid, day) DO UPDATE SET n = n + 1", [iid, day])
         _glob["n"] += 1
-        return {"reply": reply, "left": max(0, DAILY_AI_LIMIT - used - 1), "limit": DAILY_AI_LIMIT}
+        resp = {"reply": reply, "left": max(0, DAILY_AI_LIMIT - used - 1), "limit": DAILY_AI_LIMIT}
+        if ctx and sr.get("sources"):
+            resp["sources"] = sr["sources"]            # new app versions can show them as chips; old ones ignore the field
+        if ctx and sr.get("images"):
+            resp["images"] = sr["images"]
+        return resp
     except Exception as e:
         print("chat error:", e)
         return JSONResponse({"error": "server"}, status_code=500)
