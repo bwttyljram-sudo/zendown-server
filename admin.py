@@ -3,6 +3,7 @@ import html
 import time
 from datetime import datetime, timezone
 
+import aiadmin
 import db
 
 DAY = 86400_000
@@ -128,6 +129,7 @@ th,td{{padding:8px 10px;text-align:right;border-bottom:1px solid #1D2B45}}th{{co
 <h2>متوسط أزمنة المعالجة (7 أيام)</h2>{table(["المنصة","العدد","المعالجة قبل البدء","الزمن الكلي","معالجة (نتيجة مُعاد استخدامها)","معالجة (بدون)"], tm)}
 <h2>أكثر الأخطاء (7 أيام)</h2>{table(["المنصة","الخطأ","العدد"], errs)}
 <h2>الروابط الملصوقة لكل منصة (7 أيام)</h2>{table(["المنصة","العدد"], res[13])}
+{aiadmin.section_for_admin()}
 <h2>إصدارات التطبيق</h2>{table(["الإصدار","الأجهزة"], res[6])}
 </body></html>"""
 
