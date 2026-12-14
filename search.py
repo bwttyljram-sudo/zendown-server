@@ -22,6 +22,7 @@ import db
 
 LANGSEARCH_KEY = os.environ.get("LANGSEARCH_API_KEY", "").strip()
 LANGSEARCH_DAY_CAP = int(os.environ.get("LANGSEARCH_DAY_CAP", "400"))      # searches per day, all users
+LANGSEARCH_DAY_TOKENS = int(os.environ.get("LANGSEARCH_DAY_TOKENS", "0"))  # LangSearch free plan is metered in TOKENS per UTC day (0 = do not limit by tokens; copy the TPD from its dashboard)
 TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_SEARCH = os.environ.get("GEMINI_SEARCH", "0") == "1"                # off by default: Gemini is not used for search now
@@ -53,8 +54,8 @@ def set_ask(fn):
 AR = re.compile(r"[؀-ۿ]")
 FRESH = re.compile(
     r"(اخبار|أخبار|خبر|اليوم|الان|الآن|الحين|حالياً|حاليا|آخر|اخر |أحدث|احدث|جديد|سعر|اسعار|أسعار|نتيجة|نتائج|مباراة|طقس|الطقس|"
-    r"ترند|رئيس|وزير|منصب|إصدار|اصدار|2025|2026|2027|"
-    r"\b(news|today|now|latest|current|currently|price|prices|score|scores|weather|release|released|new|trending|who is the|ceo of|president)\b)", re.I)
+    r"ترند|رئيس|وزير|منصب|إصدار|اصدار|ثروة|ثروه|صافي الثروة|ترتيب|عدد سكان|2025|2026|2027|"
+    r"\b(news|today|now|latest|current|currently|price|prices|score|scores|weather|release|released|new|trending|who is the|ceo of|president|net worth|worth|ranking|population)\b)", re.I)
 SKIP = re.compile(
     r"(^|\s)(مرحبا|هلا|السلام|شلونك|شخبارك|كيفك|شكرا|شكراً|تسلم|hi|hello|hey|thanks|thank you)(\s|$|[!.؟?])", re.I)
 APP = re.compile(
@@ -134,7 +135,7 @@ PLAN_SYSTEM = (
     "(English for global topics, Arabic for Arabic-world topics). Resolve pronouns/follow-ups from the earlier messages.\n"
     "- freshness: oneDay for 'today/now/latest news', oneWeek for 'this week', oneMonth for 'recent', oneYear for 'this year', "
     "a single date for 'on <date>' and a range for 'between/last N days' (convert relative dates using TODAY). noLimit when time does not matter. "
-    "For anything about 'current/now/latest' status prefer oneMonth or oneYear rather than noLimit.\n"
+    "For anything about 'current/now/latest' status, and for values that change over time (net worth, prices, rankings, population, who holds a role, versions), never use noLimit: use oneMonth or oneYear.\n"
     "- entity: the exact English Wikipedia title of ONE well-known person, place, company, animal, landmark or product the question is mainly about "
     "(for a picture), else an empty string."
 )
@@ -195,7 +196,7 @@ def wikipedia(q, lang):
             "action": "query", "format": "json", "generator": "search", "gsrsearch": q, "gsrlimit": 3,
             "prop": "extracts", "exintro": 1, "explaintext": 1, "exlimit": 3, "exchars": 900, "redirects": 1})
         pages = (r.json().get("query") or {}).get("pages") or {}
-        for p in sorted(pages.values(), key=lambda p: p.get("index", 9))[:2]:
+        for p in sorted(pages.values(), key=lambda p: p.get("index", 9))[:1]:      # only the best match: the 2nd hit is often unrelated
             ext = (p.get("extract") or "").strip()
             if ext:
                 out.append({"title": p.get("title", ""), "text": ext, "date": "",
@@ -253,7 +254,7 @@ def langsearch(q, freshness="noLimit"):
     """Main web layer. Returns (items, label)."""
     if not LANGSEARCH_KEY or time.time() < _ls["cool"]:
         return [], ""
-    if _kv_count("ls_" + _today()) >= LANGSEARCH_DAY_CAP:
+    if _kv_count("ls_" + _today()) >= LANGSEARCH_DAY_CAP or (LANGSEARCH_DAY_TOKENS and _kv_count("lst_" + _today()) >= LANGSEARCH_DAY_TOKENS * 0.92):
         print("langsearch: daily cap reached")
         return [], ""
     body = {"query": q[:300], "count": 5, "contents": {"text": {"maxCharacters": 1200}}}
@@ -270,6 +271,13 @@ def langsearch(q, freshness="noLimit"):
         return [], ""
     _kv_inc("ls_" + _today())
     j = r.json()
+    try:                                  # real token usage reported by LangSearch (input + output)
+        u = j.get("usage") or {}
+        tk = int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)
+        if tk > 0:
+            db.q("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + ?", ["lst_" + _today(), str(tk), tk])
+    except Exception:
+        pass
     vals = (((j.get("data") or {}).get("webPages") or {}).get("value")) or []
     out = []
     for x in vals:
