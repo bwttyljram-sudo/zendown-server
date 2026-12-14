@@ -133,4 +133,3 @@ th,td{{padding:8px 10px;text-align:right;border-bottom:1px solid #1D2B45}}th{{co
 <h2>إصدارات التطبيق</h2>{table(["الإصدار","الأجهزة"], res[6])}
 </body></html>"""
 
-
