@@ -362,12 +362,62 @@ def format_block(items, src, freshness, query):
     return (f"SOURCE TYPE: {src}\nSEARCH QUERY: {query}" + (f"\nTIME FILTER: {freshness}" if freshness != "noLimit" else "") + "\n" + body)
 
 
+def _fname(u):
+    p = u.split("?")[0].split("/")
+    return p[-2] if "/thumb/" in u and len(p) > 1 else p[-1]
+
+
+def wiki_images(entity, limit=6):
+    """Up to `limit` real photographs of a well-known entity: the article's lead picture first, then the other photos used in the
+    article (flags, logos, maps, icons and drawings are filtered out). Free, each with the article link as the credit. Returns a list."""
+    if not entity:
+        return []
+    key = "imgs:" + entity.lower()
+    hit = _cget(key)
+    if hit is not None:
+        return hit or []
+    out = []
+    try:
+        lead = wiki_image(entity)
+        if lead:
+            out.append(lead)
+        r = requests.get("https://en.wikipedia.org/w/api.php", headers=UA, timeout=6, params={
+            "action": "query", "format": "json", "redirects": 1, "generator": "images", "titles": entity, "gimlimit": 30,
+            "prop": "imageinfo", "iiprop": "url|size|mime", "iiurlwidth": 640})
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        bad = re.compile(r"flag|logo|icon|map|signature|symbol|coat[_ ]of|commons-|wiki|button|stub|ambox|question|edit-|portal|crystal|folder|blank|"
+                         r"increase|decrease|steady|pictogram|diagram|chart|graph|locator|svg|seal|emblem|crest|arrow", re.I)
+        have = {_fname(x["url"]) for x in out}
+        cands = []
+        for p in pages.values():
+            ii = (p.get("imageinfo") or [{}])[0]
+            if ii.get("mime") not in ("image/jpeg", "image/png"):
+                continue
+            if ii.get("width", 0) < 400 or ii.get("height", 0) < 300:
+                continue
+            if bad.search(p.get("title", "")):
+                continue
+            th = ii.get("thumburl") or ii.get("url")
+            if not th or _fname(th) in have:
+                continue
+            cands.append((ii.get("width", 0) * ii.get("height", 0), {"url": th, "title": re.sub(r"^File:|\.\w+$", "", p.get("title", "")),
+                                                                    "page": ii.get("descriptionurl", ""), "credit": "Wikipedia"}))
+        cands.sort(key=lambda c: -c[0])
+        for _, c in cands:
+            if len(out) >= limit:
+                break
+            out.append(c)
+    except Exception as e:
+        print("wiki images error:", type(e).__name__, e)
+    _cput(key, out or "")
+    return out
+
+
 def _images(entity):
     try:
-        im = wiki_image(entity) if entity else None
+        return wiki_images(entity) if entity else []
     except Exception:
-        im = None
-    return [im] if im else []
+        return []
 
 
 def lookup2(msgs, iid="", trace=None, force=False):
