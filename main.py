@@ -214,7 +214,7 @@ def global_count(day: str) -> int:
     return _glob["n"]
 
 
-def ask_model(messages, models=None, max_tokens=2600):
+def ask_model(messages, models=None, max_tokens=2600, effort="low", timeout=40):
     """Tries each model in order; moves on when one is rate-limited, too big, empty or down. Logs the real reason.
     `models` / `max_tokens` let small helper calls (search planner, image reader) use a lighter setup."""
     if not GROQ_KEY:
@@ -223,10 +223,10 @@ def ask_model(messages, models=None, max_tokens=2600):
         for with_effort in ((True, False) if m.startswith("openai/gpt-oss") else (False,)):
             body = {"model": m, "messages": messages, "temperature": 0.5, "max_tokens": max_tokens}
             if with_effort:
-                body["reasoning_effort"] = "low"   # faster answers
+                body["reasoning_effort"] = effort   # "low" = faster answers; "high" = the app's deep-thinking mode
             try:
                 r = requests.post("https://api.groq.com/openai/v1/chat/completions", json=body,
-                                  headers={"Authorization": "Bearer " + GROQ_KEY}, timeout=40)
+                                  headers={"Authorization": "Bearer " + GROQ_KEY}, timeout=timeout)
                 if r.status_code == 200:
                     ch = r.json()["choices"][0]
                     txt = (ch["message"].get("content") or "").strip()
@@ -299,8 +299,9 @@ def _chat(headers, j):
         clean = trim_history(clean)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         sysmsgs = [{"role": "system", "content": system_prompt(lang, today, imggen.public_on())}]
+        mode = j.get("mode") if j.get("mode") in ("web", "think") else ""     # chosen in the app's "+" menu (old apps send nothing)
         try:
-            sr = search.lookup2(clean, iid)
+            sr = search.lookup2(clean, iid, force=(mode == "web"))
         except Exception as e:
             print("search error:", type(e).__name__, e)
             sr = {"ctx": "", "failed": False, "images": [], "sources": []}
@@ -309,7 +310,13 @@ def _chat(headers, j):
             sysmsgs.append({"role": "system", "content": "[search results] retrieved just now (" + today + "). Numbered sources follow. Base the answer on them when relevant, cite with [1], [2] inside the text, and finish with a short 'المصادر' list of markdown links using ONLY the urls given here (never invent a link). If the sources disagree or look old, say so.\n" + ctx})
         elif failed:
             sysmsgs.append({"role": "system", "content": "[search results] The question needs current information but the search returned nothing. Do not guess current facts; say you could not verify the latest information."})
-        reply = ask_model(sysmsgs + clean)
+        if mode == "think":
+            sysmsgs.append({"role": "system", "content": "[deep thinking] The person asked you to think deeply. Work through the problem carefully and check your reasoning before answering. Give a complete, well-organised answer (steps, comparisons or a short conclusion when useful) and do not pad it."})
+            reply = ask_model(sysmsgs + clean, models=MODELS[:2], max_tokens=4500, effort="high", timeout=85)
+        else:
+            reply = ask_model(sysmsgs + clean)
+        if not reply and mode == "think":
+            reply = ask_model(sysmsgs + clean)                    # the deep attempt failed or was too big: normal answer instead of an error
         if not reply and len(clean) > 1:
             reply = ask_model(sysmsgs + clean[-1:])      # last resort: only the newest message
         if not reply:
