@@ -370,11 +370,12 @@ def _images(entity):
     return [im] if im else []
 
 
-def lookup2(msgs, iid="", trace=None):
-    """Returns dict: ctx, failed, images, sources. `trace` (a dict) gets debug info for the admin test page."""
+def lookup2(msgs, iid="", trace=None, force=False):
+    """Returns dict: ctx, failed, images, sources. `trace` (a dict) gets debug info for the admin test page.
+    force=True: the person chose "search the web" in the app, so the gate and the planner cannot say no."""
     out = {"ctx": "", "failed": False, "images": [], "sources": []}
     users = [m for m in msgs if m["role"] == "user"]
-    if not users or not should_search(users[-1]["content"]):
+    if not users or (not force and not should_search(users[-1]["content"])):
         if trace is not None:
             trace["decision"] = "gate: no search (greeting / app question / too short)"
         return out
@@ -382,7 +383,7 @@ def lookup2(msgs, iid="", trace=None):
     last = users[-1]["content"]
     fresh_rule = is_fresh(last)
     pl = plan(msgs) if PLANNER_ENABLED else None
-    if pl is not None and not pl["search"] and not fresh_rule:
+    if pl is not None and not pl["search"] and not fresh_rule and not force:
         if trace is not None:
             trace.update(planner=pl, decision="planner: no search")
         return out
@@ -425,8 +426,8 @@ def lookup2(msgs, iid="", trace=None):
                      results=items[:MAX_SOURCES], images=imgs, err=err)
     _log(iid, q, freshness, used or "none", len(items), ms, pl is not None, bool(imgs), err)
     if not items:
-        _cput(key, {"ctx": "", "failed": fresh, "sources": []})
-        out.update(failed=fresh, images=imgs)
+        _cput(key, {"ctx": "", "failed": fresh or force, "sources": []})
+        out.update(failed=fresh or force, images=imgs)
         return out
     ctx = format_block(items, src, freshness, q)
     if fresh and src == "ويكيبيديا":
