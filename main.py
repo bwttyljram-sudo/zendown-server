@@ -19,6 +19,7 @@ import aiquota
 import db
 import imggen
 import search
+import transcribe
 from prompt import system_prompt
 
 API_VERSION = 1
@@ -28,7 +29,7 @@ DAILY_AI_LIMIT = int(os.environ.get("DAILY_AI_LIMIT", "200"))        # messages 
 GLOBAL_AI_LIMIT = int(os.environ.get("GLOBAL_AI_LIMIT", "4000"))    # messages per day, all devices (protects the free AI quota)
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
-EVENTS = {"app_open", "link", "link_invalid", "dl_start", "dl_ok", "dl_fail", "caption", "ai", "ping", "session", "feedback"}
+EVENTS = {"app_open", "link", "link_invalid", "dl_start", "dl_ok", "dl_fail", "caption", "ai", "tr", "ping", "session", "feedback"}
 
 
 @asynccontextmanager
@@ -356,6 +357,58 @@ def _image(headers, j, ip):
         return JSONResponse({"error": "server"}, status_code=500)
 
 
+# ------------------------------------------------------------------ speech to text
+@app.post("/v1/transcribe")
+async def transcribe_ep(req: Request):
+    """Body = raw audio bytes (small mono mp3). Query: dur = length in seconds."""
+    body = await req.body()
+    try:
+        dur = float(req.query_params.get("dur", "0"))
+    except Exception:
+        dur = 0.0
+    return await run_in_threadpool(_transcribe, req.headers, body, dur, client_ip(req))
+
+
+def _transcribe(headers, data, dur, ip):
+    try:
+        iid = auth(headers)
+        if not iid:
+            return JSONResponse({"error": "auth"}, status_code=401)
+        res, status = transcribe.handle(iid, sha(ip)[:16], data, dur, rate_ok)
+        return JSONResponse(res, status_code=status)
+    except Exception as e:
+        print("transcribe error:", type(e).__name__, e)
+        return JSONResponse({"error": "server"}, status_code=500)
+
+
+@app.post("/v1/tidy")
+async def tidy_ep(req: Request):
+    try:
+        j = await req.json()
+    except Exception:
+        return JSONResponse({"error": "bad"}, status_code=400)
+    return await run_in_threadpool(_tidy, req.headers, j)
+
+
+def _tidy(headers, j):
+    try:
+        iid = auth(headers)
+        if not iid:
+            return JSONResponse({"error": "auth"}, status_code=401)
+        if not transcribe.public_on():
+            return JSONResponse({"error": "disabled"}, status_code=403)
+        text = str((j or {}).get("text") or "").strip()
+        if not text:
+            return JSONResponse({"error": "bad"}, status_code=400)
+        if not rate_ok("tidy:" + iid, 6, 120):
+            return JSONResponse({"error": "slow_down"}, status_code=429)
+        out, ok = transcribe.tidy(text, ask_model)
+        return {"text": out or text, "tidied": bool(ok)}
+    except Exception as e:
+        print("tidy error:", type(e).__name__, e)
+        return JSONResponse({"error": "server"}, status_code=500)
+
+
 app.include_router(aiadmin.router)
 
 
@@ -432,6 +485,10 @@ def get_config():
             fl["img"] = bool(imggen.public_on())
         except Exception:
             fl["img"] = False
+        try:                                    # the app shows the audio-transcription button as available while this is true
+            fl["tr"] = bool(transcribe.public_on())
+        except Exception:
+            fl["tr"] = False
         cfg["flags"] = fl
         return JSONResponse(cfg, headers={"Cache-Control": "max-age=60"})
     except Exception:
