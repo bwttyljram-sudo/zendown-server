@@ -16,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 import aiquota
 import db
 import imggen
+import transcribe
 import search
 
 router = APIRouter()
@@ -105,7 +106,7 @@ def section_for_admin() -> str:
                '<div style="margin-top:8px"><a href="/admin/ai">إعدادات الحدود</a> · <a href="/admin/ai/test">تجربة توليد</a></div>')
     except Exception as e:
         img = f"<h2>الصور</h2><div class='muted'>غير متاح: {esc(str(e)[:120])}</div>"
-    return img + search_section()
+    return img + whisper_section() + search_section()
 
 
 # ------------------------------------------------------------------ search stats + test page
@@ -280,5 +281,71 @@ async def admin_ai_test(req: Request):
                         f"<label>صورة للتعديل (اختياري)</label><input id=file type=file accept='image/*'><input id=img name=img type=hidden>"
                         f"<img id=pv style='display:none;max-width:160px;margin-top:8px;border-radius:8px'><br><br><button>ولّد</button></form>"
                         f"{out}{TEST_JS}</body></html>")
+
+
+# ------------------------------------------------------------------ speech to text (Whisper): stats + limits page
+TR_FIELDS = [("enabled", "تفعيل تفريغ الصوت", "bool"), ("public", "متاح للمستخدمين (يظهر الزر في التطبيق)", "bool"),
+             ("per_user_daily", "عمليات يومية لكل جهاز", "int"), ("per_ip_daily", "عمليات يومية لكل شبكة (IP)", "int"),
+             ("daily_budget", "سقف الثواني الصوتية اليومي العام", "int"), ("max_minutes", "أطول مقطع (دقائق)", "int")]
+
+
+def whisper_section() -> str:
+    try:
+        key = transcribe.KEY
+        L = aiquota.limits(key)
+        used, n = aiquota.today_used(key)
+        d7 = int(time.time() * 1000) - 7 * 86400_000
+        res = db.run([
+            ("SELECT COUNT(*), COALESCE(SUM(actual),0), COALESCE(AVG(ms),0) FROM ai_log WHERE model=? AND ok=1 AND ts>=?", [key, d7]),
+            ("SELECT COUNT(*) FROM ai_log WHERE model=? AND ok=0 AND ts>=?", [key, d7]),
+            ("SELECT datetime(ts/1000,'unixepoch'), err FROM ai_log WHERE model=? AND ok=0 ORDER BY id DESC LIMIT 5", [key]),
+        ])
+        c7, secs7, avg = res[0][0]
+        cards = [("استهلاك اليوم (ثانية)", f"{int(used)} / {L['daily_budget']}"), ("عمليات اليوم", n), ("عمليات (7 أيام)", c7),
+                 ("دقائق صوت (7 أيام)", int(secs7 / 60)), ("متوسط الزمن", f"{(avg or 0) / 1000:.1f}s"), ("فشل (7 أيام)", res[1][0][0]),
+                 ("متاح للمستخدمين", "نعم" if transcribe.public_on() else "لا"), ("مفتاح Groq", "جاهز ✓" if transcribe.configured() else "ناقص: GROQ_API_KEY")]
+        ch = "".join(f'<div class="card" style="display:inline-block;min-width:130px;margin:4px"><div style="font-size:20px;font-weight:700">{esc(v)}</div><div class="m">{esc(k)}</div></div>' for k, v in cards)
+        fails = "".join(f"<div class='m'>{esc(r[0])} — {esc(r[1])}</div>" for r in res[2])
+        return "<h2>تفريغ الصوت (Whisper)</h2>" + ch + fails + '<div style="margin-top:8px"><a href="/admin/transcribe">إعدادات الحدود</a></div>'
+    except Exception as e:
+        return f"<h2>تفريغ الصوت</h2><div class='m'>غير متاح: {esc(str(e)[:120])}</div>"
+
+
+@router.api_route("/admin/transcribe", methods=["GET", "POST"], response_class=HTMLResponse)
+async def admin_transcribe(req: Request):
+    if not _ok(req):
+        return _deny()
+    msg = ""
+    key = transcribe.KEY
+    if req.method == "POST":
+        form = parse_qs((await req.body()).decode("utf-8", "replace"))
+        new = {}
+        for k, _, t in TR_FIELDS:
+            if t == "bool":
+                new[k] = 1 if form.get(k, ["0"])[0] in ("1", "on") else 0
+            else:
+                try:
+                    new[k] = max(0, min(int(form.get(k, [""])[0]), 1_000_000))
+                except Exception:
+                    pass
+        try:
+            await run_in_threadpool(aiquota.save_limits, key, new)
+            msg = "تم الحفظ."
+        except Exception as e:
+            msg = "لم يُحفظ: " + str(e)[:150]
+    L = await run_in_threadpool(aiquota.limits, key)
+    rows = ""
+    for k, label, t in TR_FIELDS:
+        if t == "bool":
+            rows += f'<label><input type=checkbox name={k} value=1 {"checked" if L[k] else ""}> {esc(label)}</label>'
+        else:
+            rows += f'<label>{esc(label)}</label><input name={k} type=number value="{esc(L[k])}">'
+    cfg = "جاهز ✓" if transcribe.configured() else '<span class="r">ناقص: أضف GROQ_API_KEY في Render</span>'
+    return HTMLResponse(f"<!doctype html><html dir=rtl lang=ar><head>{STYLE}<title>ZenDown — تفريغ الصوت</title></head><body>"
+                        f"<h1>إعدادات تفريغ الصوت</h1><div class='m'><a href='/admin'>← الإحصائيات</a></div>"
+                        f"<p class=g>{esc(msg)}</p><div class='m'>اتصال Groq: {cfg}</div>"
+                        f"<form method=post class=card>{rows}<br><br><button>حفظ</button></form>"
+                        f"<div class='m'>تُطبَّق الحدود خلال 20 ثانية. العدّ اليومي يتصفّر 00:00 UTC. "
+                        f"الزر يظهر في التطبيق خلال دقيقة من تفعيل «متاح للمستخدمين».</div></body></html>")
 
 
